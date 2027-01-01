@@ -1,0 +1,33 @@
+name: Promote Workbench
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Tested prerelease tag
+        required: true
+        type: string
+permissions:
+  contents: write
+  packages: write
+  actions: read
+  security-events: read
+concurrency:
+  group: workbench-releases
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - run: go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/release.py stable "$CANDIDATE"

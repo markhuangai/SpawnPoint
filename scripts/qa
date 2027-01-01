@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Optional isolated usability trial. Expose only the MCP endpoint to the operator."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from workbench import CONFIG, KEY, Client, docker
+from shop import INIT, build, snapshot, verify
+
+STATE = Path("target/qa.json")
+
+
+class PrivateClient(Client):
+    def __init__(self, record):
+        self.record = record
+
+    def rpc(self, method, params=None):
+        # The coordinator talks from another container on the internal network.
+        payload = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params or {}))
+        return json.loads(docker("exec", "-i", self.record["peer"], "node", "-e", """
+const req = require('fs').readFileSync(0);
+fetch('http://spawnpoint:8080/mcp', {method:'POST', body:req, headers:{
+ 'X-Test':require('fs').readFileSync('/tmp/key','utf8'),
+ 'Accept':'application/json, text/event-stream', 'Content-Type':'application/json',
+ 'MCP-Protocol-Version':'2025-11-25'
+}}).then(r=>r.text()).then(console.log)
+""", stdin=payload))
+
+
+def save(data):
+    STATE.write_text(json.dumps(data))
+
+
+def down():
+    if not STATE.exists():
+        return
+    data = json.loads(STATE.read_text())
+    for k, kind in [('peer', 'container'), ('server', 'container'), ('network', 'network'), ('tag', 'image')]:
+        if k not in data:
+            continue
+        name = data[k]
+        if kind == "image":
+            assert name == "spawnpoint-qa:" + data["id"]
+        else:
+            labels = "{{.Labels}}" if kind == "network" else "{{.Config.Labels}}"
+            assert "spawnpoint.qa:" + data["id"] in docker(kind, "inspect", "-f", labels, name)
+        docker(kind, "rm", *(["-f", "-v"] if kind == "container" else []), name)
+        del data[k]
+        save(data)
+    STATE.unlink()
+
+
+def up():
+    STATE.parent.mkdir(exist_ok=True)
+    data = {"id": uuid.uuid4().hex}
+    STATE.touch(mode=0o600, exist_ok=False)
+    save(data)
+    try:
+        label = "spawnpoint.qa=" + data["id"]
+        tag = "spawnpoint-qa:" + data["id"]
+        build(tag)
+        data["tag"] = tag
+        save(data)
+        data["network"] = docker("network", "create", "--internal", "--label", label, "qa-" + data["id"])
+        save(data)
+        flags = ["--network", data["network"], "--label", label]
+        data["peer"] = docker("run", "-d", *flags, "--entrypoint", "sleep", tag, "infinity")
+        save(data)
+        data["server"] = docker("create", *flags, "--network-alias", "spawnpoint",
+                                "-e", "SPAWNPOINT_UID=21000", "-e", "SPAWNPOINT_GID=21001",
+                                "--entrypoint", "/bin/sh", tag, "-ec",
+                                "chown 60000 /etc/spawnpoint/config.json; chmod 400 /etc/spawnpoint/config.json; "
+                                "exec /usr/bin/tini -- /usr/local/bin/spawnpoint")
+        save(data)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config"
+            path.write_text(json.dumps(CONFIG))
+            docker("cp", str(path), data["server"] + ":/etc/spawnpoint/config.json")
+            path.write_text(KEY)
+            docker("cp", str(path), data["peer"] + ":/tmp/key")
+        docker("start", data["server"])
+        client = PrivateClient(data)
+        assert client.rpc("tools/list")["result"]["tools"]
+        client.success(INIT)
+        data["before"] = snapshot(data["server"])
+        save(data)
+        print("Ready on internal network", data["network"], "at http://spawnpoint:8080/mcp")
+        print("Use only the MCP client. Synthetic X-Test is in /tmp/key inside peer", data["peer"])
+    except BaseException:
+        down()
+        raise
+
+
+if sys.argv[1:] == ["up"]:
+    up()
+elif sys.argv[1:] == ["down"]:
+    down()
+elif sys.argv[1:] == ["verify"]:
+    data = json.loads(STATE.read_text())
+    client = PrivateClient(data)
+    dirs = client.success("git -C shop worktree list --porcelain").splitlines()
+    trees = [line[9:] for line in dirs if line.startswith("worktree ")]
+    assert len(trees) == 2
+    assert client.success("git --git-dir=origin.git branch --format='%(refname:short)'").strip() == "main"
+    verify(data["server"], client, data["before"], trees[1])
+else:
+    sys.exit("usage: scripts/qa up|verify|down")

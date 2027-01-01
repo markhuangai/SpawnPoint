@@ -1,0 +1,149 @@
+name: Workbench
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+  PACKAGE: ghcr.io/markhuangai/spawnpoint-e2e
+jobs:
+  unit:
+    name: V1 unit
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.policy.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - run: |
+          rustup show active-toolchain
+          cargo install --locked cargo-llvm-cov --version 0.9.4
+          ./scripts/check unit
+      - id: policy
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]') }}
+        run: echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+  image:
+    name: V1 image
+    needs: unit
+    if: needs.unit.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build from the exact head with no registry credentials
+        run: |
+          docker build --platform linux/amd64 --provenance=false \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$SOURCE" -t runtime:local .
+      - id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          tag="candidate-$SOURCE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ -n "$PR" ]]; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" = "$SOURCE"
+            tag="test-$PR"
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker tag runtime:local "$PACKAGE:$tag"
+          docker push "$PACKAGE:$tag" | tee "$RUNNER_TEMP/pushed"
+          digest=$(awk '/digest: sha256:/{print $3}' "$RUNNER_TEMP/pushed")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$PACKAGE@$digest" >> "$GITHUB_OUTPUT"
+          echo "Tested source $SOURCE image $digest"
+  local:
+    name: V1 image, integration and E2E (read-only PR)
+    needs: unit
+    if: needs.unit.outputs.publish == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: V1 image
+        run: ./scripts/check image
+      - name: V1 integration
+        run: ./scripts/check integration
+      - name: V1 E2E
+        run: ./scripts/check e2e
+  test:
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [integration, E2E]
+    name: V1 ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Pull ${{ env.IMAGE }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE"
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$SOURCE"
+      - name: Exercise runtime
+        run: |
+          if [[ "$SUITE" == integration ]]; then SKIP_BUILD=1 ./scripts/check image; fi
+          ./scripts/check "${SUITE,,}"
+  policy:
+    name: V1 release policy
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - run: |
+          go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          PATH="$(go env GOPATH)/bin:$PATH" ./scripts/check release
+  checks:
+    name: V1 checks
+    needs: [unit, image, test, local, policy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          UNIT: ${{ needs.unit.result }}
+          POLICY: ${{ needs.policy.result }}
+          PUBLISH: ${{ needs.unit.outputs.publish }}
+          IMAGE: ${{ needs.image.result }}
+          TEST: ${{ needs.test.result }}
+          LOCAL: ${{ needs.local.result }}
+        run: |
+          test "$UNIT/$POLICY" = success/success
+          if [[ "$PUBLISH" == true ]]; then
+            test "$IMAGE/$TEST/$LOCAL" = success/success/skipped
+          else
+            test "$IMAGE/$TEST/$LOCAL" = skipped/skipped/success
+          fi

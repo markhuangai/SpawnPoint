@@ -1,0 +1,11 @@
+# Docker Desktop with Compose 2.24.4+. Keep config on a Linux filesystem.
+services:
+  spawnpoint:
+    volumes: !override
+      - settings:/etc/spawnpoint:ro
+      - home:/home/agent
+      - state:/var/lib/spawnpoint
+volumes:
+  settings:
+    external: true
+    name: ${SPAWNPOINT_CONFIG:?set SPAWNPOINT_CONFIG to the config volume name}
