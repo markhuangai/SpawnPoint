@@ -313,8 +313,13 @@ impl Transfers {
                     let mut old = vec![0; bytes.len()];
                     tmp.read_exact(&mut old)?;
                     ensure!(bytes == old, "changed chunk");
-                } else {
-                    tmp.write_all(&bytes)?;
+                } else if let Err(write) = tmp.write_all(&bytes) {
+                    // write_all can append a prefix before failing. Keep the
+                    // last acknowledged offset valid for an identical retry.
+                    if let Err(rollback) = tmp.as_file().set_len(len) {
+                        bail!("chunk write failed: {write}, rollback failed: {rollback}");
+                    }
+                    return Err(write.into());
                 }
                 Ok(json!({"next":end.max(len)}))
             }

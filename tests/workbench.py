@@ -607,7 +607,32 @@ def pid_capacity():
         check_released()
 
 
+def partial_chunk():
+    # The worker has space for only part of the second chunk until filler is removed.
+    with container(extra=["--tmpfs", "/scratch:size=65536,uid=21000,gid=21001,mode=0700"]) as (_, c):
+        path = "/scratch/item"
+        c.tool("write", path=path, text="original")
+        c.success("head -c 32768 /dev/zero > /scratch/filler")
+        prefix, tail = b"a" * 4096, b"b" * 49152
+        data = prefix + tail
+        upload = c.tool("upload_start", path=path, size=len(data), replace_existing=True,
+                        sha256=hashlib.sha256(data).hexdigest())
+        c.tool("upload_chunk", id=upload["id"], offset=0, data=base64.b64encode(prefix).decode())
+        chunk = dict(id=upload["id"], offset=len(prefix), data=base64.b64encode(tail).decode())
+        failure = c.tool("upload_chunk", **chunk, fail=True)
+        check("os error 28" in failure["error"], "partial write did not report ENOSPC")
+        check(c.download(path) == b"original", "failed chunk changed destination")
+        staged = c.success("stat -c %s /scratch/.tmp*").strip()
+        check(staged == str(len(prefix)), f"expected {len(prefix)} staged bytes, got {staged}")
+        c.success("rm /scratch/filler")
+        retry = c.tool("upload_chunk", **chunk)
+        check(retry["next"] == len(data), f"retry expected offset {len(data)}, got {retry['next']}")
+        c.tool("upload_finish", id=upload["id"])
+        check(c.download(path) == data, "recovered upload lost prefix or changed chunk bytes")
+
+
 def integration():
+    partial_chunk()
     pid_capacity()
     worker_loss()
     with persistent() as mounts:

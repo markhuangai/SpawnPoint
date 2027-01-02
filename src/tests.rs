@@ -716,3 +716,48 @@ fn process_limit() -> Result<()> {
     assert_eq!(fresh["stdout"], "recovered\n");
     Ok(())
 }
+
+#[test]
+fn interrupted_chunk_retry() -> Result<()> {
+    use nix::sys::{
+        resource::{Resource::RLIMIT_FSIZE, getrlimit, setrlimit},
+        signal::{SigSet, Signal},
+    };
+
+    // Isolate the file-size limit and pending SIGXFSZ from the other tests.
+    const PARENT: &str = "SPAWNPOINT_CHUNK_TEST_PARENT";
+    if std::env::var(PARENT).ok() != Some(nix::unistd::getppid().to_string()) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::interrupted_chunk_retry", "--nocapture"])
+            .env(PARENT, std::process::id().to_string())
+            .status()?;
+        ensure!(status.success(), "chunk retry child failed: {status}");
+        return Ok(());
+    }
+
+    let root = tempdir()?;
+    let path = root.path().join("asset");
+    let files = files::Transfers::default();
+    let up = files.call(
+        "upload_start",
+        &json!({"path":path,"size":4,"sha256":hash(b"abcd")}),
+    )?;
+    files.call(
+        "upload_chunk",
+        &json!({"id":up["id"],"offset":0,"data":B64.encode("a")}),
+    )?;
+    let chunk = json!({"id":up["id"],"offset":1,"data":B64.encode("bcd")});
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGXFSZ);
+    blocked.thread_block()?;
+    let (soft, hard) = getrlimit(RLIMIT_FSIZE)?;
+    setrlimit(RLIMIT_FSIZE, 2, hard)?;
+    let attempt = files.call("upload_chunk", &chunk);
+    setrlimit(RLIMIT_FSIZE, soft, hard)?;
+    assert!(attempt.is_err());
+    assert!(!path.exists());
+    assert_eq!(files.call("upload_chunk", &chunk)?["next"], 4);
+    files.call("upload_finish", &up)?;
+    assert_eq!(fs::read(path)?, b"abcd");
+    Ok(())
+}
