@@ -1,5 +1,4 @@
 {
-  "hosts": ["localhost", "127.0.0.1"],
   "auth": {
     "mode": "header",
     "name": "X-SpawnPoint",

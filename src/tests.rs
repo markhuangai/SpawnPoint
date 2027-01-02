@@ -3,7 +3,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 fn config() -> boot::Config {
-    serde_json::from_value(json!({"hosts":["localhost"],"auth":{"mode":"header","name":"x-auth","value":"synthetic"},"grants":{"SAMPLE":"example"}})).unwrap()
+    serde_json::from_value(json!({"auth":{"mode":"header","name":"x-auth","value":"synthetic"},"grants":{"SAMPLE":"example"}})).unwrap()
 }
 fn app(root: &Path) -> server::App {
     let (a, b) = UnixStream::pair().unwrap();
@@ -22,9 +22,12 @@ fn config_checks() {
         c.grants.insert(name.into(), "test".into());
         assert!(c.validate().is_err())
     }
-    let mut c = config();
-    c.hosts.clear();
-    assert!(c.validate().is_err());
+    assert!(
+        serde_json::from_value::<boot::Config>(
+            json!({"auth":{"mode":"none"},"hosts":["localhost"]})
+        )
+        .is_err()
+    );
     let mut c = config();
     c.grants.insert("T".into(), "synthetic".into());
     assert!(c.validate().is_err());
@@ -224,13 +227,14 @@ fn http() -> Result<()> {
         ] {
             let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
             let req = Request::post("/mcp")
-                .header("host", "localhost")
+                .header("host", "workbench.example:8443")
                 .header("x-auth", "synthetic")
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", "2025-11-25")
                 .body(Body::from(body.to_string()))?;
             let response = router.clone().oneshot(req).await?;
+            assert_eq!(response.status(), 200, "{method}");
             let bytes = to_bytes(response.into_body(), 1_000_000).await?;
             let text = String::from_utf8(bytes.to_vec())?;
             assert!(text.contains(expected), "{method} {text}");
