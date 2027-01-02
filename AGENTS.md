@@ -1,6 +1,6 @@
 # Working on SpawnPoint
 
-SpawnPoint is a self-hosted MCP server for remote agents working in a Docker environment the operator prepares. Start with [README.md](README.md). **V1, the workbench, is in design.** No application build or test commands exist yet.
+SpawnPoint is a self-hosted MCP server for remote agents working in a Docker environment the operator prepares. Start with [README.md](README.md). V1 is the Rust workbench. Follow [README.md](README.md) for the pinned toolchain, configuration and runtime limits.
 
 ## Before making changes
 
@@ -53,3 +53,11 @@ Set `destructiveHint` to `false` for a write only if it is purely additive. Set 
 - For implementation work, prefer maintained libraries and test real behavior through a direct MCP client against a disposable container. Use synthetic credentials. Exercise failure paths including denied private reads, lost replies, changed file revisions and interrupted transfers.
 - Keep unit and direct container tests suitable for GitHub-hosted Linux runners. Check real AI accounts, MCPHub, device access and host-specific mounts separately. Playwright inside Docker cannot establish that a remote platform's own browser can reach the app.
 - Report what changed, evidence from the checks, failures and untested behavior. Investigate before retrying. If a failure recurs or a fix introduces a regression, pause the affected work, explain the smaller alternative and wait for the owner's decision.
+
+## Development checks
+
+Run `./scripts/check unit` before building the application image. Require 90% aggregate production Rust line coverage from unit tests. Then run `./scripts/check image`, `./scripts/check integration`, `./scripts/check e2e` and `./scripts/check release`, or use `./scripts/check all` for the sequence. Integration and browser tests use the same runtime. Use disposable Docker resources and synthetic credentials. Never point a test at a real registry or remote repository for writes.
+
+The advisory fresh-agent trial uses `./scripts/qa up`, an isolated MCP-only client on the printed internal network, and `./scripts/qa verify`. Ask the operator to fix the cart in a linked worktree, return a diff and trace, preserve the original checkout and avoid pushing. Record friction separately. Always run `./scripts/qa down`. Lack of a suitable isolated client leaves this trial unverified.
+
+Verify the exact PR head, V1 checks and CodeQL. Assess CodeRabbit feedback when available. Leave release verification, stable promotion and package visibility to the authorized maintainer.

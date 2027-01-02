@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export IMAGE=${IMAGE:-spawnpoint:local}
+case ${1:-all} in
+    unit)
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+        cargo llvm-cov --locked --workspace --lib --bins --fail-under-lines 90 \
+            --ignore-filename-regex 'src/tests\.rs$' | awk '
+            {print}
+            /^TOTAL/ && $8 > 0 && $10+0 >= 90 {passed=1}
+            END {if (!passed) {print "Missing or insufficient production line coverage"; exit 1}}'
+        ;;
+    image)
+        if [[ ${SKIP_BUILD:-0} != 1 ]]; then
+            docker build --platform linux/amd64 -t "$IMAGE" .
+        fi
+        python3 tests/workbench.py image
+        ;;
+    integration|e2e) python3 tests/workbench.py "$1" ;;
+    release) python3 tests/release.py ;;
+    all) for step in unit image integration e2e release; do "$0" "$step"; done ;;
+    *) exit 2 ;;
+esac
