@@ -59,6 +59,8 @@ SpawnPoint marks status checks as read-only and commands as capable of making ch
 
 ## Local quickstart
 
+For a reusable configuration, copy [config.example.json](config.example.json) to `config.json` and set `auth.value` to a token generated with `openssl rand -hex 32`. The server rejects the blank value. Git ignores the private copy. On Linux, set its mode to `0600`, export `SPAWNPOINT_CONFIG="$PWD/config.json"` and set `SPAWNPOINT_TOKEN` to the same token. Start at `docker compose build` below.
+
 Use Docker with Compose 2.23.1 or later. On Docker Desktop use the volume instructions below instead. Run from the checkout on Linux. This example uses header authentication and a temporary config outside the build context. Keep the token private.
 
 ```bash
