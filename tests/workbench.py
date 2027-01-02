@@ -15,8 +15,7 @@ import uuid
 
 IMAGE = os.getenv("IMAGE", "spawnpoint:local")
 KEY = "test-only-" + uuid.uuid4().hex
-CONFIG = {"hosts": ["localhost", "127.0.0.1", "spawnpoint"],
-          "auth": {"mode": "header", "name": "X-Test", "value": KEY},
+CONFIG = {"auth": {"mode": "header", "name": "X-Test", "value": KEY},
           "grants": {"SAMPLE": "grant-" + uuid.uuid4().hex}}
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
@@ -222,10 +221,12 @@ echo retained > project""")
 
 
 def protocols(c):
-    c.rpc("tools/list", headers={"X-Test": None}, expected=401)
-    c.rpc("tools/list", headers={"X-Test": "wrong"}, expected=401)
-    c.rpc("tools/list", headers={"Origin": "https://other.invalid"}, expected=403)
-    c.rpc("tools/list", headers={"Host": "other.invalid"}, expected=[400, 403, 421])
+    alternate = {"Host": "workbench.example:8443"}
+    check(c.rpc("tools/list", headers=alternate)["result"]["tools"], "alternate Host refused discovery")
+    c.rpc("tools/list", headers={**alternate, "X-Test": None}, expected=401)
+    c.rpc("tools/list", headers={**alternate, "X-Test": "wrong"}, expected=401)
+    c.rpc("tools/list", headers={**alternate, "Origin": "https://other.invalid"}, expected=403)
+    c.rpc("tools/list", headers={"Host": "invalid host"}, expected=400)
     old = c.rpc("initialize", {"protocolVersion": LEGACY, "capabilities": {},
                                "clientInfo": {"name": "fixture", "version": "1"}}, LEGACY)
     check(old["result"]["protocolVersion"] == LEGACY, "wrong legacy protocol negotiation")
@@ -700,8 +701,10 @@ def integration():
             check(c.tool("job_status", id=pending["id"])["state"] == "interrupted", "interrupted job was not marked interrupted")
             recovered = c.run("echo saved", reference="finished")
             check(recovered["id"] == finished["id"] and recovered["stdout"] == "saved\n", "replacement lost retained job ID or output")
-    with container(config={"hosts": CONFIG["hosts"], "auth": {"mode": "none"}}) as (_, c):
-        check(c.rpc("tools/list", headers={"X-Test": None})["result"]["tools"], "explicitly isolated mode refused discovery")
+    with container(config={"auth": {"mode": "none"}}) as (_, c):
+        headers = {"Host": "spawnpoint:8080", "X-Test": None}
+        check(c.rpc("tools/list", headers=headers)["result"]["tools"], "explicitly isolated mode refused discovery")
+        c.rpc("tools/list", headers={**headers, "Origin": "https://other.invalid"}, expected=403)
         c.tool("job_status", id=pending["id"], fail=True)
         c.tool("download_chunk", id=handle["id"], offset=0, fail=True)
 

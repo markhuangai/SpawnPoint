@@ -319,7 +319,8 @@ async fn auth(config: Arc<Config>, req: Request, next: Next) -> Result<Response,
 pub fn router(app: App) -> Router {
     let config = app.config.clone();
     let settings = StreamableHttpServerConfig::default()
-        .with_allowed_hosts(config.hosts.clone())
+        // The SDK otherwise restricts Host to local addresses by default.
+        .disable_allowed_hosts()
         .with_legacy_session_mode(false)
         .with_json_response(true);
     let svc: StreamableHttpService<App, LocalSessionManager> =

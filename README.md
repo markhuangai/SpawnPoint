@@ -67,7 +67,7 @@ Use Docker with Compose 2.23.1 or later. On Docker Desktop use the volume instru
 docker compose version
 export SPAWNPOINT_CONFIG="$(mktemp)"
 export SPAWNPOINT_TOKEN="$(openssl rand -hex 32)"
-printf '{"hosts":["localhost","127.0.0.1"],"auth":{"mode":"header","name":"X-SpawnPoint","value":"%s"}}\n' "$SPAWNPOINT_TOKEN" > "$SPAWNPOINT_CONFIG"
+printf '{"auth":{"mode":"header","name":"X-SpawnPoint","value":"%s"}}\n' "$SPAWNPOINT_TOKEN" > "$SPAWNPOINT_CONFIG"
 docker compose build
 docker run --rm --entrypoint /bin/chown -v "$SPAWNPOINT_CONFIG:/config" spawnpoint:local 60000:60000 /config
 docker compose up -d --wait
@@ -88,7 +88,7 @@ export COMPOSE_FILE=compose.yaml:compose.desktop.yaml
 export SPAWNPOINT_CONFIG="$(docker volume create)"
 export SPAWNPOINT_TOKEN="$(openssl rand -hex 32)"
 docker compose build
-printf '{"hosts":["localhost","127.0.0.1"],"auth":{"mode":"header","name":"X-SpawnPoint","value":"%s"}}\n' "$SPAWNPOINT_TOKEN" | docker run --rm -i --entrypoint /bin/sh -v "$SPAWNPOINT_CONFIG:/settings" spawnpoint:local -ec 'umask 077; cat > /settings/config.json; chown 60000:60000 /settings/config.json'
+printf '{"auth":{"mode":"header","name":"X-SpawnPoint","value":"%s"}}\n' "$SPAWNPOINT_TOKEN" | docker run --rm -i --entrypoint /bin/sh -v "$SPAWNPOINT_CONFIG:/settings" spawnpoint:local -ec 'umask 077; cat > /settings/config.json; chown 60000:60000 /settings/config.json'
 docker compose up -d --wait
 ```
 
@@ -96,7 +96,9 @@ Save the volume name for later starts. For token rotation stop the service, gene
 
 ## Operating the workbench
 
-- **Access**. Use direct Streamable HTTP at `/mcp`. The 2026-07-28 protocol uses per-request metadata and matching MCP headers. Discovery is optional. Clients on 2025-11-25 can initialize first. Non-browser clients only, requests with an Origin are rejected. Set `hosts` to allowed authorities. For MCPHub add its private upstream hostname, for example `spawnpoint:8080`. Protect cross-machine traffic with TLS or an encrypted private network. Keep the service off the public internet.
+**Upgrading from v1.0.0-rc.0** — Remove the top-level `hosts` field from your private configuration when switching to the new image. Older images require it. The new image rejects unknown settings. If you relied on hostname filtering, configure it at your reverse proxy before upgrading.
+
+- **Access**. Use direct Streamable HTTP at `/mcp`. The 2026-07-28 protocol uses per-request metadata and matching MCP headers. Discovery is optional. Clients on 2025-11-25 can initialize first. SpawnPoint accepts any valid HTTP `Host` without registration and rejects requests carrying an `Origin` header. Compose publishes on loopback by default. Protect cross-machine traffic with TLS or an encrypted private network. Keep the service off the public internet.
 - **Settings**. Mount JSON at `/etc/spawnpoint/config.json` read-only, owned by 60000 with mode 0600. Header names are Authorization or X-prefixed. Only explicitly isolated routes should use `"auth":{"mode":"none"}`. Startup refuses missing settings, worker-readable credentials and colliding IDs. Mount only the settings file or a dedicated read-only settings volume. Never mount the Docker socket.
 - **Accounts**. Startup needs root to prepare the account and mount roots. The controller drops to 60000 and the worker to `SPAWNPOINT_UID` and `SPAWNPOINT_GID` (both default to 1000). Use free nonzero IDs. The service changes ownership of the mount roots only. Use a dedicated home. A bind mount at `/home/agent` exposes host edits immediately. Persist `/var/lib/spawnpoint` separately and exclusively for SQLite history and logs. Back it up as sensitive data.
 - **Trust**. All clients and programs in a worker share one trust boundary. They can modify mounted files, use network access and disclose anything they can read. Ordinary container environment variables are shared. To inject a named variable, add a protected top-level `grants` map such as `{"SAMPLE":"example"}` and pass `"grants":["SAMPLE"]` to a command. Only the command and its descendants receive it automatically. Other same-user processes may observe secrets. Never put controller credentials in grants or environment variables. Use separate containers for separate trust groups.

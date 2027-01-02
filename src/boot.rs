@@ -12,7 +12,6 @@ pub const HOME: &str = "/home/agent";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub hosts: Vec<String>,
     pub auth: Auth,
     #[serde(default)]
     pub grants: HashMap<String, String>,
@@ -26,14 +25,6 @@ pub enum Auth {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         use axum::http::{HeaderName, HeaderValue};
-        ensure!(
-            !self.hosts.is_empty()
-                && self
-                    .hosts
-                    .iter()
-                    .all(|h| h.parse::<axum::http::uri::Authority>().is_ok()
-                        && !h.contains(['*', '@']))
-        );
         if let Auth::Header { name, value } = &self.auth {
             let key = name.parse::<HeaderName>()?;
             ensure!(key == "authorization" || key.as_str().starts_with("x-"));
