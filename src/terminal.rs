@@ -8,7 +8,8 @@ use nix::{
 use std::{
     fs::File,
     os::{fd::AsRawFd, unix::process::CommandExt},
-    process::Command,
+    process::{Child, Command},
+    sync::mpsc,
 };
 
 #[derive(Default)]
@@ -40,31 +41,25 @@ impl Sessions {
                     Ok(())
                 });
             }
-            let mut child = cmd.spawn()?;
-            let pid = Pid::from_raw(child.id() as i32);
-            let output = Arc::new(Mutex::new(Vec::new()));
-            let data = output.clone();
             let mut reader = master.try_clone()?;
             use nix::fcntl::{FcntlArg, OFlag, fcntl};
             fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
             let key = id();
             let sessions = self.0.clone();
-            sessions.lock().unwrap().insert(
-                key.clone(),
-                Arc::new(Session {
-                    master,
-                    pid,
-                    output,
-                }),
-            );
             let handle = key.clone();
-            thread::spawn(move || {
-                let _ = child.wait();
-                sessions.lock().unwrap().remove(&handle);
-            });
-            let live = Arc::downgrade(&data);
-            drop(data);
-            thread::spawn(move || {
+            let output = Arc::new(Mutex::new(Vec::new()));
+
+            // Reserve both helpers before starting the shell. On setup failure
+            // dropping the sender and output releases any reserved helpers.
+            let (started, pending) = mpsc::channel::<Child>();
+            thread::Builder::new().spawn(move || {
+                if let Ok(mut child) = pending.recv() {
+                    let _ = child.wait();
+                    sessions.lock().unwrap().remove(&handle);
+                }
+            })?;
+            let live = Arc::downgrade(&output);
+            thread::Builder::new().spawn(move || {
                 let mut buf = [0; 8192];
                 while let Some(output) = live.upgrade() {
                     match reader.read(&mut buf) {
@@ -76,7 +71,24 @@ impl Sessions {
                         Err(_) => break,
                     }
                 }
-            });
+            })?;
+
+            let child = cmd.spawn()?;
+            let pid = Pid::from_raw(child.id() as i32);
+            self.0.lock().unwrap().insert(
+                key.clone(),
+                Arc::new(Session {
+                    master,
+                    pid,
+                    output,
+                }),
+            );
+            if let Err(mpsc::SendError(mut child)) = started.send(child) {
+                self.0.lock().unwrap().remove(&key);
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("terminal monitor unavailable");
+            }
             return Ok(json!({"id":key}));
         }
         let key = field(a, "id")?;

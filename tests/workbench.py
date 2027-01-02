@@ -346,7 +346,56 @@ def file_pages(c):
           f"expected 3072 ordered filenames with no duplicates, received {len(names)}")
 
 
-def files(c):
+def linked_files(c):
+    c.success("mkdir links; ln -s ../actual links/current; ln -s /home/agent/links/current absolute")
+    c.tool("edit", path="absolute", old="before", new="after", fail=True)
+    c.success("test ! -e actual && test -L absolute && test -L links/current")
+    c.tool("write", path="absolute", text="before")
+    c.tool("edit", path="links/current", old="before", new="after")
+    check(c.download("actual") == b"after", "linked edit did not update target")
+    args = dict(path="absolute", replace_existing=True, size=3, sha256=hashlib.sha256(b"abc").hexdigest())
+    up = c.tool("upload_start", **args)
+    c.tool("upload_chunk", id=up["id"], offset=0, data="YWJj")
+    c.success("ln -sfn ../other links/current")
+    failure = c.tool("upload_finish", id=up["id"], fail=True)
+    check("destination link changed" in failure["error"], "upload did not detect retargeting")
+    c.tool("transfer_abort", id=up["id"])
+    c.success("test ! -e other && test -L absolute && test -L links/current")
+    up = c.tool("upload_start", **args)
+    c.tool("upload_chunk", id=up["id"], offset=0, data="YWJj")
+    c.tool("upload_finish", id=up["id"])
+    check(c.download("other") == b"abc" and c.download("actual") == b"after",
+          "linked upload changed the wrong destination")
+    c.success("test -L absolute && test -L links/current")
+    c.tool("write", path="linked", text="denied", fail=True)
+
+
+def upload_policy(c):
+    args = dict(path="policy", size=3, sha256=hashlib.sha256(b"abc").hexdigest())
+    upload = c.tool("upload_start", **args)
+    c.tool("upload_chunk", id=upload["id"], offset=0, data="YWJj")
+    c.tool("write", path="policy", text="concurrent")
+    c.tool("upload_finish", id=upload["id"], fail=True)
+    c.tool("upload_start", **args, fail=True)
+    c.tool("upload_start", **args, replace_existing=False, fail=True)
+    check(c.download("policy") == b"concurrent", "default upload overwrote concurrent change")
+    c.success("rm policy")
+    c.tool("upload_finish", id=upload["id"])
+    check(c.download("policy")==b"abc", "retry lost staged bytes")
+    created = c.success("stat -c %a policy").strip()
+    check(created=="600", f"new upload expected 600, got {created}")
+    upload = c.tool("upload_start", **args, replace_existing=True)
+    c.tool("upload_chunk", id=upload["id"], offset=0, data="YWJj")
+    c.success("rm policy; mkdir policy")
+    c.tool("upload_finish", id=upload["id"], fail=True)
+    c.success("rmdir policy; echo old >policy; chmod 755 policy")
+    c.tool("upload_finish", id=upload["id"])
+    check(c.download("policy")==b"abc", "retry after failed replacement lost staged bytes")
+    replaced = c.success("stat -c %a policy").strip()
+    check(replaced=="755", f"replaced upload expected 755, got {replaced}")
+
+
+def files(c, cid):
     path = "text"
     c.tool("write", path=path, text="same\nsame\nold\n")
     for word, count in [("same",2), ("absent",0)]:
@@ -366,7 +415,7 @@ def files(c):
         c.tool("write", path=path, text=text)
         check(c.tool("read", path=path)["text"] == text, "shorter whole-file write left unexpected data")
     for data in [b"", os.urandom(600000)]:
-        start = dict(path=path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        start = dict(path=path, replace_existing=True, size=len(data), sha256=hashlib.sha256(data).hexdigest())
         up = c.tool("upload_start", **start)
         for pos in range(0, len(data), up["chunk_size"]):
             chunk = data[pos:pos + up["chunk_size"]]
@@ -377,7 +426,11 @@ def files(c):
         c.tool("write",path=path,text="pending")
         def published():
             for _ in range(100):
-                if c.download(path) == data:
+                # One open sees either complete inode. A chunked download started
+                # before the atomic rename would correctly reject the change.
+                digest = docker("exec", "-u", "21000:21001", cid,
+                                "sha256sum", "/home/agent/" + path).split()[0]
+                if digest == start["sha256"]:
                     return
                 time.sleep(.02)
             raise AssertionError("finish reply discarded but expected replacement never appeared")
@@ -391,13 +444,13 @@ def files(c):
         c.tool("upload_finish", id=up["id"])
         c.tool("download_chunk", id=down["id"], offset=0, fail=True)
         check(c.tool("read", path=path)["text"] == "keep", "finish retry replaced intervening edit")
-    up = c.tool("upload_start", path=path, size=3, sha256="0"*64)
+    up = c.tool("upload_start", path=path, replace_existing=True, size=3, sha256="0"*64)
     c.tool("upload_chunk", id=up["id"], offset=1, data="YQ==", fail=True)
     c.tool("upload_chunk", id=up["id"], offset=0, data="YWJj")
     rejected = c.tool("upload_finish", id=up["id"], fail=True)
     c.tool("transfer_abort", id=up["id"])
     check(c.download(path) == b"keep", "invalid upload changed destination")
-    valid = c.tool("upload_start", path=path, size=3, sha256=hashlib.sha256(b"abc").hexdigest())
+    valid = c.tool("upload_start", path=path, replace_existing=True, size=3, sha256=hashlib.sha256(b"abc").hexdigest())
     c.tool("upload_chunk", id=valid["id"], offset=0, data="YWJj")
     c.tool("transfer_abort", id=valid["id"])
     c.tool("upload_finish", id=valid["id"], fail=True)
@@ -470,12 +523,98 @@ def terminal(c):
     return key
 
 
-def integration():
+def worker_loss():
     with persistent() as mounts:
         with container(mounts=mounts) as (cid, c):
-            for case in [protocols, jobs, files, file_pages, terminal, terminal_bytes]:
+            failed = c.run("exit 17")
+            check(failed["exit"] == 17, f"expected command exit 17, got {failed['exit']}")
+            c.success("true")
+            active = c.tool("background", reference="worker-loss", shell="echo once >> worker-runs; sleep 30")
+            c.success("for i in $(seq 1 50); do test ! -s worker-runs || exit 0; sleep .05; done; exit 1")
+            # Select only the long-lived worker in this disposable container.
+            worker = docker("exec", cid, "sh", "-ec", """
+                for f in /proc/[0-9]*/status; do
+                    awk '/^Name:/ {sp=($2=="spawnpoint")} /^Pid:/ {p=$2} /^Uid:/ && sp && $3==21000 {print p}' "$f"
+                done""")
+            check(worker.isdecimal() and int(worker)>1, "expected one live worker PID")
+            docker("exec", "-d", cid, "sh", "-ec", 'kill -KILL "$1"', "terminate-worker", worker)
+            for _ in range(50):
+                if docker("inspect", "-f", "{{.State.Running}}", cid) == "false":
+                    break
+                time.sleep(.1)
+            exit_code = docker("inspect", "-f", "{{.State.ExitCode}}", cid)
+            check(exit_code == "1", f"worker loss expected container exit 1, got {exit_code}")
+            logs = subprocess.run(["docker", "logs", cid], capture_output=True, text=True, check=True).stderr
+            check("stage=runtime code=worker_disconnected" in logs, "worker loss missing from diagnostics")
+        with container(mounts=mounts) as (_, c):
+            check(c.tool("job_status", id=failed["id"])["exit"] == 17, "completed command history lost")
+            status = c.tool("job_status", id=active["id"])
+            check(status["state"] in ("interrupted", "unknown"),
+                  f"worker loss expected interrupted or unknown, got {status['state']}")
+            check(c.success("cat worker-runs") == "once\n", "interrupted job was replayed")
+
+
+def pid_capacity():
+    with container(extra=["--pids-limit", "128", "-e", "TOKIO_WORKER_THREADS=2"]) as (cid, c):
+        c.success("true")
+        # Warm up the HTTP blocking pool. Do not count the inspecting cat process.
+        time.sleep(.1)
+        baseline = int(docker("exec", cid, "cat", "/sys/fs/cgroup/pids.current")) - 1
+        for slots in (4, 3, 1, 0):
+            request = dict(reference=f"capacity-{slots}", shell="echo unexpected > marker; exec sleep .5")
+            docker("update", "--pids-limit", str(baseline + slots), cid)
+            try:
+                failed = c.tool("background", **request)
+            finally:
+                docker("update", "--pids-limit", "128", cid)
+            check(failed["state"] == "launch_failed",
+                  f"expected launch_failed with {slots} PID slots, got {failed['state']}")
+            retry = c.tool("background", **request)
+            check(retry["id"] == failed["id"] and retry["state"] == "launch_failed",
+                  "capacity failure replayed after limits were restored")
+            c.success("test ! -e marker")
+
+        def check_released():
+            for _ in range(30):
+                current = int(docker("exec", cid, "cat", "/sys/fs/cgroup/pids.current")) - 1
+                if current == baseline:
+                    return
+                time.sleep(.05)
+            raise AssertionError(f"terminal cleanup expected {baseline} tasks, observed {current}")
+
+        for slots in (2, 3):
+            check_released()
+            docker("update", "--pids-limit", str(baseline + slots), cid)
+            try:
+                start = time.monotonic()
+                reply = c.tool("terminal_open", fail=True)
+                elapsed = time.monotonic() - start
+                check(elapsed < 3 and "id" not in reply,
+                      f"terminal_open with {slots} free slots expected prompt refusal, took {elapsed:.2f}s")
+            finally:
+                docker("update", "--pids-limit", "128", cid)
+            check_released()
+
+        key = c.tool("terminal_open")["id"]
+        c.tool("terminal_write", id=key, text="echo $((123+456))\n")
+        for _ in range(100):
+            if "579" in c.tool("terminal_read", id=key, cursor=0)["text"]:
+                break
+            time.sleep(.02)
+        else:
+            raise AssertionError("terminal did not respond after restoring process capacity")
+        c.tool("terminal_close", id=key)
+        check_released()
+
+
+def integration():
+    pid_capacity()
+    worker_loss()
+    with persistent() as mounts:
+        with container(mounts=mounts) as (cid, c):
+            for case in [protocols, jobs, files, upload_policy, linked_files, file_pages, terminal, terminal_bytes]:
                 print(case.__name__, flush=True)
-                outcome = case(c)
+                outcome = files(c, cid) if case == files else case(c)
                 if case == jobs:
                     logs = subprocess.run(["docker","logs",cid], capture_output=True, text=True, check=True).stderr
                     check("code=disconnected" in logs, "regular command kept its reply wait after disconnect")
@@ -493,7 +632,7 @@ def integration():
             pending = c.tool("background", shell="sleep 90", reference="interrupted")
             finished = c.run("echo saved", reference="finished")
             handle = c.tool("download_start", path="text")
-            upload = c.tool("upload_start", path="text", size=6, sha256=hashlib.sha256(b"abcdef").hexdigest())
+            upload = c.tool("upload_start", path="text", replace_existing=True, size=6, sha256=hashlib.sha256(b"abcdef").hexdigest())
             c.tool("upload_chunk", id=upload["id"], data="YWJj", offset=0)
             broken = c.tool("background", reference="loss",
                             shell="echo prefix; while [ ! -e go ]; do sleep .05; done; echo missing; "

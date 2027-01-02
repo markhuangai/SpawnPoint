@@ -2,7 +2,9 @@
 """Optional isolated usability trial. Expose only the MCP endpoint to the operator."""
 import json
 from pathlib import Path
+import subprocess
 import sys
+import time
 import tempfile
 import uuid
 
@@ -22,12 +24,37 @@ class PrivateClient(Client):
         payload = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params or {}))
         return json.loads(docker("exec", "-i", self.record["peer"], "node", "-e", """
 const req = require('fs').readFileSync(0);
-fetch('http://spawnpoint:8080/mcp', {method:'POST', body:req, headers:{
+const discovery = JSON.parse(req).method === 'tools/list';
+fetch('http://spawnpoint:8080/mcp', {method:'POST', body:req,
+ signal: discovery ? AbortSignal.timeout(1000) : undefined, headers:{
  'X-Test':require('fs').readFileSync('/tmp/key','utf8'),
  'Accept':'application/json, text/event-stream', 'Content-Type':'application/json',
  'MCP-Protocol-Version':'2025-11-25'
-}}).then(r=>r.text()).then(console.log)
+}}).then(async r=>{
+ if (!r.ok) throw new Error('HTTP ' + r.status);
+ console.log(await r.text());
+}).catch(e=>{
+ if (discovery && (e.cause?.code === 'ECONNREFUSED' || e.name === 'TimeoutError')) process.exit(75);
+ console.error('MCP request failed', e.name, e.cause?.code || '');
+ process.exit(1);
+})
 """, stdin=payload))
+
+
+def wait_ready(client, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            response = client.rpc("tools/list")
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 75:
+                raise
+            time.sleep(.1)
+            continue
+        if not response.get("result", {}).get("tools"):
+            raise RuntimeError("authenticated tools/list returned no tools")
+        return
+    raise TimeoutError("authenticated tools/list unavailable before QA deadline")
 
 
 def save(data):
@@ -83,7 +110,7 @@ def up():
             docker("cp", str(path), data["peer"] + ":/tmp/key")
         docker("start", data["server"])
         client = PrivateClient(data)
-        assert client.rpc("tools/list")["result"]["tools"]
+        wait_ready(client)
         client.success(INIT)
         data["before"] = snapshot(data["server"])
         save(data)

@@ -91,17 +91,27 @@ impl Store {
         })?;
         if fresh {
             let req = json!({"id":key,"argv":argv,"cwd":cwd,"env":env});
-            let rx = client.request("launch", req);
+            let client = client.clone();
             let store = self.clone();
             let job = key.clone();
             let (tx, wait) = mpsc::channel();
-            thread::spawn(move || {
+            // Only dispatch once there is a thread to record the result.
+            let collector = thread::Builder::new().spawn(move || {
+                let rx = client.request("launch", req);
                 let result = store.capture(&job, rx, &tx);
                 if result.is_err() {
                     eprintln!("stage=job job={job} code=state_unavailable");
                 }
                 let _ = tx.send(true);
             });
+            if collector.is_err() {
+                self.record(
+                    &key,
+                    json!({"id":key,"state":"launch_failed","exit":null,
+                    "signal":null,"incomplete":false}),
+                );
+                eprintln!("stage=job job={key} code=collector_unavailable");
+            }
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(5) {
                 if cancelled() {

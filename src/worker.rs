@@ -21,6 +21,7 @@ fn send(wire: &Wire, key: &str, body: V, last: bool) -> Result<()> {
 pub struct Client {
     wire: Wire,
     routes: Routes,
+    pub(crate) disconnected: tokio::sync::watch::Receiver<()>,
 }
 impl Client {
     pub fn connect(mut socket: UnixStream) -> Result<Self> {
@@ -29,6 +30,7 @@ impl Client {
         ensure!(ready == [1]);
         let routes = Routes::default();
         let readers = routes.clone();
+        let (lifetime, disconnected) = tokio::sync::watch::channel(());
         let wire = Arc::new(Mutex::new(socket.try_clone()?));
         thread::spawn(move || {
             for line in BufReader::new(socket).lines().map_while(Result::ok) {
@@ -43,9 +45,14 @@ impl Client {
                     map.remove(&key);
                 }
             }
+            drop(lifetime);
             readers.lock().unwrap().clear();
         });
-        Ok(Self { wire, routes })
+        Ok(Self {
+            wire,
+            routes,
+            disconnected,
+        })
     }
     pub fn request(&self, op: &str, args: V) -> Result<mpsc::Receiver<V>> {
         let key = id();
@@ -79,12 +86,22 @@ pub fn serve(mut socket: UnixStream) -> Result<()> {
     let wire = Arc::new(Mutex::new(socket.try_clone()?));
     for line in BufReader::new(socket).lines() {
         let (key, (op, args), _): (String, (String, V), bool) = serde_json::from_str(&line?)?;
-        let (worker, wire) = (worker.clone(), wire.clone());
-        thread::spawn(move || {
-            let result = worker.dispatch(&op, &args, &|data| send(&wire, &key, data, false));
+        let worker = worker.clone();
+        let channel = wire.clone();
+        let route = key.clone();
+        let dispatch = thread::Builder::new().spawn(move || {
+            let result = worker.dispatch(&op, &args, &|data| send(&channel, &route, data, false));
             let value = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-            let _ = send(&wire, &key, value, true);
+            let _ = send(&channel, &route, value, true);
         });
+        if dispatch.is_err() {
+            send(
+                &wire,
+                &key,
+                json!({"error":"worker capacity unavailable"}),
+                true,
+            )?;
+        }
     }
     Ok(())
 }
@@ -108,24 +125,8 @@ impl Worker {
         let key = field(a, "id")?;
         let args: Vec<String> = serde_json::from_value(a["argv"].clone())?;
         let env: HashMap<String, String> = serde_json::from_value(a["env"].clone())?;
-        let mut child = Command::new(&args[0])
-            .args(&args[1..])
-            .envs(env)
-            .current_dir(field(a, "cwd")?)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(key.into(), Pid::from_raw(child.id() as i32));
-        let _ = emit(json!({"started":true}));
-        let out = child.stdout.take().unwrap();
-        let err = child.stderr.take().unwrap();
         let (closed, eof) = mpsc::channel();
-        let drain = |mut input: Box<dyn Read + Send>, stream: &str| {
+        let drain = |mut input: std::io::PipeReader, stream: &str| {
             let mut buf = [0; 16384];
             loop {
                 match input.read(&mut buf) {
@@ -144,10 +145,29 @@ impl Worker {
         };
         // A child may inherit a pipe beyond the leader's lifetime. Observe exit
         // separately, retaining the PID until group cancellation is unregistered.
-        thread::scope(|scope| {
+        let mut child = thread::scope(|scope| -> Result<_> {
             use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-            scope.spawn(|| drain(Box::new(out), "stdout"));
-            scope.spawn(|| drain(Box::new(err), "stderr"));
+            // Reserve the drains before any side effects. On setup failure the
+            // local writers drop before scope joins the readers.
+            let (out, stdout) = std::io::pipe()?;
+            let (err, stderr) = std::io::pipe()?;
+            thread::Builder::new().spawn_scoped(scope, || drain(out, "stdout"))?;
+            thread::Builder::new().spawn_scoped(scope, || drain(err, "stderr"))?;
+            let child = Command::new(&args[0])
+                .args(&args[1..])
+                .envs(env)
+                .current_dir(field(a, "cwd")?)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()?;
+            self.jobs
+                .lock()
+                .unwrap()
+                .insert(key.into(), Pid::from_raw(child.id() as i32));
+            let _ = emit(json!({"started":true}));
+
             let pid = Id::Pid(Pid::from_raw(child.id() as i32));
             let status = waitid(pid, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT);
             // Give readers a chance to deliver ordinary final output first.
@@ -158,11 +178,12 @@ impl Worker {
                     Ok(WaitStatus::Signaled(_, signal, _)) => {
                         json!({"draining":true,"signal":signal as i32})
                     }
-                    _ => return,
+                    _ => return Ok(child),
                 };
                 let _ = emit(early);
             }
-        });
+            Ok(child)
+        })?;
         self.jobs.lock().unwrap().remove(key);
         let status = child.wait();
         use std::os::unix::process::ExitStatusExt;

@@ -83,8 +83,8 @@ fn tools() -> Vec<Tool> {
         ),
         (
             "upload_start",
-            "Stage a replacement with total byte size and lowercase SHA-256",
-            "path size sha256",
+            "Stage an upload with total size and SHA-256. Set replace_existing=true to overwrite.",
+            "path size sha256 replace_existing?",
             false,
         ),
         (
@@ -157,6 +157,7 @@ fn tools() -> Vec<Tool> {
                 required.push(k);
             }
             props[k] = match k {
+                "replace_existing" => json!({"type":"boolean","default":false}),
                 "argv" | "grants" => json!({"type":"array","items":{"type":"string"}}),
                 "size" | "offset" | "cursor" | "rows" | "cols" => {
                     json!({"type":"integer","minimum":0})
@@ -328,10 +329,14 @@ pub fn router(app: App) -> Router {
         .layer(from_fn(move |req, next| auth(config.clone(), req, next)))
 }
 pub fn listen(config: Config, client: worker::Client, jobs: jobs::Store) -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(async {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
         serve(listener, config, client, jobs).await
-    })
+    });
+    // Do not hold the failed service open for a blocked request.
+    runtime.shutdown_background();
+    result
 }
 pub async fn serve(
     listener: tokio::net::TcpListener,
@@ -339,6 +344,7 @@ pub async fn serve(
     client: worker::Client,
     jobs: jobs::Store,
 ) -> Result<()> {
+    let mut disconnected = client.disconnected.clone();
     let app = App {
         config: Arc::new(config),
         client,
@@ -350,6 +356,8 @@ pub async fn serve(
         id(),
         app.jobs.workspace
     );
-    axum::serve(listener, router(app)).await?;
-    Ok(())
+    tokio::select! {
+        _ = disconnected.changed() => bail!("worker_disconnected"),
+        result = axum::serve(listener, router(app)).into_future() => Ok(result?),
+    }
 }

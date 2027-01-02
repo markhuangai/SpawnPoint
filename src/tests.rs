@@ -537,3 +537,182 @@ fn terminal_byte_continuation() -> Result<()> {
     }
     bail!("terminal lost partial UTF-8 input")
 }
+
+#[test]
+fn upload_retries_failed_publish() -> Result<()> {
+    let root = tempdir()?;
+    let target = root.path().join("file");
+    let transfers = files::Transfers::default();
+    let up = transfers.call(
+        "upload_start",
+        &json!({"path":target,"size":3,"sha256":hash(b"abc")}),
+    )?;
+    transfers.call(
+        "upload_chunk",
+        &json!({"id":up["id"],"offset":0,"data":"YWJj"}),
+    )?;
+    fs::create_dir(&target)?;
+    assert!(transfers.call("upload_finish", &up).is_err());
+    fs::remove_dir(&target)?;
+    let reply = transfers.call("upload_finish", &up)?;
+    assert_eq!(fs::read(&target)?, b"abc");
+    fs::write(&target, "later")?;
+    assert_eq!(transfers.call("upload_finish", &up)?, reply);
+    assert_eq!(fs::read(&target)?, b"later");
+    Ok(())
+}
+
+#[test]
+fn linked_destinations() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempdir()?;
+    let dir = root.path().join("dir");
+    fs::create_dir(&dir)?;
+    let target = dir.join("target");
+    let relative = root.path().join("relative");
+    let absolute = root.path().join("absolute");
+    symlink("dir/target", &relative)?;
+    symlink(&relative, &absolute)?;
+    let f = files::Transfers::default();
+    let edit = json!({"path":absolute,"old":"before","new":"after"});
+    assert!(f.call("edit", &edit).is_err());
+    assert!(!target.exists());
+    f.call("write", &json!({"path":absolute,"text":"before"}))?;
+    assert_eq!(fs::read_to_string(&target)?, "before");
+    f.call("edit", &edit)?;
+    assert_eq!(fs::read_to_string(&target)?, "after");
+    let start = json!({"path":absolute,"replace_existing":true,"size":0,"sha256":hash(b"")});
+    let up = f.call("upload_start", &start)?;
+    fs::remove_file(&relative)?;
+    symlink("dir/other", &relative)?;
+    assert!(f.call("upload_finish", &up).is_err());
+    assert!(!dir.join("other").exists());
+    assert_eq!(fs::read_to_string(&target)?, "after");
+    f.call("transfer_abort", &up)?;
+    let fresh = f.call("upload_start", &start)?;
+    f.call("upload_finish", &fresh)?;
+    assert_eq!(fs::read(dir.join("other"))?, b"");
+    assert!(relative.is_symlink() && absolute.is_symlink());
+    let cycle = root.path().join("cycle");
+    symlink("cycle", &cycle)?;
+    assert!(f.call("write", &json!({"path":cycle,"text":"x"})).is_err());
+    assert!(cycle.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn upload_requires_explicit_replacement() -> Result<()> {
+    let root = tempdir()?;
+    let p = root.path().join("asset");
+    let f = files::Transfers::default();
+    let mut a = json!({"path":p,"size":0,"sha256":hash(b"")});
+    let up = f.call("upload_start", &a)?;
+    fs::write(&p, b"other writer")?;
+    assert!(f.call("upload_finish", &up).is_err());
+    assert!(f.call("upload_start", &a).is_err());
+    a["replace_existing"] = json!("true");
+    assert!(f.call("upload_start", &a).is_err());
+    a["replace_existing"] = json!(false);
+    assert!(f.call("upload_start", &a).is_err());
+    assert_eq!(fs::read(&p)?, b"other writer");
+    a["replace_existing"] = json!(true);
+    let overwrite = f.call("upload_start", &a)?;
+    f.call("upload_finish", &overwrite)?;
+    assert!(fs::read(&p)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn worker_loss_stops_http_service() -> Result<()> {
+    let root = tempdir()?;
+    let (mut worker, controller) = UnixStream::pair()?;
+    worker.write_all(&[1])?;
+    let client = worker::Client::connect(controller)?;
+    let store = jobs::Store::open(root.path())?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let server = tokio::spawn(server::serve(listener, config(), client, store));
+        drop(worker);
+        let result = tokio::time::timeout(Duration::from_secs(3), server).await??;
+        assert_eq!(result.unwrap_err().to_string(), "worker_disconnected");
+        Ok(())
+    })
+}
+
+#[test]
+fn upload_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir()?;
+    let p = root.path().join("deploy.sh");
+    let f = files::Transfers::default();
+    let a = json!({"path":p,"replace_existing":true,"size":0,"sha256":hash(b"")});
+    let publish = || -> Result<u32> {
+        let up = f.call("upload_start", &a)?;
+        f.call("upload_finish", &up)?;
+        Ok(p.metadata()?.permissions().mode() & 0o7777)
+    };
+    assert_eq!(publish()?, 0o600);
+    for mode in [0o755, 0o640, 0o7755] {
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;
+        assert_eq!(publish()?, mode & 0o777);
+    }
+    Ok(())
+}
+
+#[test]
+fn process_limit() -> Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NPROC, getrlimit, setrlimit};
+    use nix::unistd::{Uid, getppid};
+
+    // Resource limits are process-wide. Only lower the soft limit in a new
+    // test process after its worker and IPC threads are already running.
+    const PARENT: &str = "SPAWNPOINT_LIMIT_TEST_PARENT";
+    if std::env::var(PARENT).ok() != Some(getppid().to_string()) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::process_limit", "--nocapture"])
+            .env(PARENT, std::process::id().to_string())
+            .status()?;
+        ensure!(status.success(), "process-limit child failed: {status}");
+        return Ok(());
+    }
+
+    ensure!(
+        !Uid::effective().is_root(),
+        "run unit checks as an unprivileged user"
+    );
+    let root = tempdir()?;
+    let service = app(root.path());
+    let request = json!({"reference":"limited","cwd":root.path(),"shell":"touch marker"});
+    let terminals = terminal::Sessions::default();
+    let (soft, hard) = getrlimit(RLIMIT_NPROC)?;
+    setrlimit(RLIMIT_NPROC, 0, hard)?;
+    let launch = service.execute("background", request.clone());
+    let dispatch = service.execute("list", json!({"path":root.path()}));
+    let terminal = terminals.call("terminal_open", &json!({}));
+    setrlimit(RLIMIT_NPROC, soft, hard)?;
+    assert_eq!(
+        terminal.unwrap_err().downcast::<std::io::Error>()?.kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let session = terminals.call("terminal_open", &json!({}))?;
+    terminals.call("terminal_close", &session)?;
+
+    let job = launch?;
+    assert_eq!(job["state"], "launch_failed");
+    assert_eq!(
+        dispatch.unwrap_err().to_string(),
+        "worker capacity unavailable"
+    );
+    let retry = service.execute("background", request)?;
+    assert_eq!(retry["id"], job["id"]);
+    assert_eq!(retry["state"], "launch_failed");
+    let fresh = service.execute(
+        "run",
+        json!({
+            "reference":"recovered","cwd":root.path(),"shell":"test ! -e marker && echo recovered"
+        }),
+    )?;
+    assert_eq!(fresh["exit"], 0);
+    assert_eq!(fresh["stdout"], "recovered\n");
+    Ok(())
+}

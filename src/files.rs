@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::PermissionsExt;
 use tempfile::NamedTempFile;
 
 pub const CHUNK: usize = 256 * 1024;
@@ -14,7 +15,8 @@ fn stamp(m: &fs::Metadata) -> Revision {
 enum Transfer {
     Upload {
         tmp: NamedTempFile,
-        target: PathBuf,
+        target: Destination,
+        replace_existing: bool,
         size: u64,
         digest: String,
     },
@@ -85,14 +87,71 @@ fn limited(path: &Path) -> Result<Vec<u8>> {
     ensure!(buf.len() <= CHUNK, "use download_start and download_chunk");
     Ok(buf)
 }
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    if let Ok(meta) = path.metadata() {
-        tmp.as_file().set_permissions(meta.permissions())?;
+// A rename replaces its final path component, so resolve the leaf *before*
+// staging. canonicalize alone cannot resolve a link to a not-yet-created file.
+struct Destination {
+    requested: PathBuf,
+    resolved: PathBuf,
+}
+impl Destination {
+    fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            requested: path.to_owned(),
+            resolved: Self::resolve(path)?,
+        })
     }
-    tmp.write_all(bytes)?;
-    tmp.persist(path)?;
-    Ok(())
+    fn resolve(path: &Path) -> Result<PathBuf> {
+        let mut current = std::env::current_dir()?.join(path);
+        for _ in 0..=40 {
+            let name = current
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("expected a file path"))?;
+            ensure!(
+                current
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(name.as_encoded_bytes()),
+                "expected a file path"
+            );
+            let parent = current.parent().unwrap().canonicalize()?;
+            let candidate = parent.join(name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.is_symlink() => current = parent.join(fs::read_link(&candidate)?),
+                Ok(_) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("too many symbolic links")
+    }
+    fn stage(&self) -> Result<NamedTempFile> {
+        Ok(NamedTempFile::new_in(self.resolved.parent().unwrap())?)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            Self::resolve(&self.requested)? == self.resolved,
+            "destination link changed, reread before retrying"
+        );
+        Ok(())
+    }
+    fn upload_mode(&self) -> Result<u32> {
+        match self.resolved.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(meta.permissions().mode() & 0o777),
+            Ok(_) => bail!("upload destination is not a regular file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0o600),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn replace(&self, bytes: &[u8]) -> Result<()> {
+        let mut tmp = self.stage()?;
+        if let Ok(meta) = self.resolved.metadata() {
+            tmp.as_file().set_permissions(meta.permissions())?;
+        }
+        tmp.write_all(bytes)?;
+        self.check()?;
+        tmp.persist(&self.resolved)?;
+        Ok(())
+    }
 }
 // A page also travels as escaped JSON in the MCP compatibility text copy.
 // Bound entry counts for Linux names (255 bytes) and line numbers (<= 262144).
@@ -146,21 +205,22 @@ impl Transfers {
             }
             "write" => {
                 let text = field(a, "text")?;
-                replace(path, text.as_bytes())?;
+                Destination::new(path)?.replace(text.as_bytes())?;
                 Ok(json!({"bytes":text.len()}))
             }
             "edit" => {
                 let old = field(a, "old")?;
                 let new = field(a, "new")?;
                 ensure!(!old.is_empty(), "empty match, reread file");
-                let text = fs::read_to_string(path)?;
+                let target = Destination::new(path)?;
+                let text = fs::read_to_string(&target.resolved)?;
                 let count = text
                     .as_bytes()
                     .windows(old.len())
                     .filter(|s| *s == old.as_bytes())
                     .count();
                 ensure!(count == 1, "matches={count}, reread file before editing");
-                replace(path, text.replacen(old, new, 1).as_bytes())?;
+                target.replace(text.replacen(old, new, 1).as_bytes())?;
                 Ok(
                     json!({"replacements":1,"added":new.lines().count(),"removed":old.lines().count()}),
                 )
@@ -177,13 +237,24 @@ impl Transfers {
             let (size, digest, entry) = if op == "upload_start" {
                 let size = number(a, "size")?;
                 let digest = field(a, "sha256")?.to_owned();
-                let tmp = NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+                let target = Destination::new(&target)?;
+                let replace_existing = match a.get("replace_existing") {
+                    None => false,
+                    Some(V::Bool(value)) => *value,
+                    _ => bail!("replace_existing must be boolean"),
+                };
+                ensure!(
+                    replace_existing || !target.resolved.try_exists()?,
+                    "destination exists, set replace_existing=true to overwrite"
+                );
+                let tmp = target.stage()?;
                 (
                     size,
                     digest.clone(),
                     Upload {
                         tmp,
                         target,
+                        replace_existing,
                         size,
                         digest,
                     },
@@ -251,18 +322,58 @@ impl Transfers {
             (
                 "upload_finish",
                 Upload {
-                    tmp, size, digest, ..
+                    tmp,
+                    target,
+                    size,
+                    digest,
+                    replace_existing,
                 },
             ) => {
                 ensure!(
                     revision(tmp.path())? == (*size, digest.clone()),
                     "size or digest mismatch"
                 );
+                target.check()?;
+                let mode = if *replace_existing {
+                    target.upload_mode()?
+                } else {
+                    0o600
+                };
+                tmp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(mode))?;
                 let reply = json!({"bytes":size,"sha256":digest});
-                let Upload { tmp, target, .. } = std::mem::replace(&mut *entry, Aborted) else {
+                let Upload {
+                    tmp,
+                    target,
+                    replace_existing,
+                    size,
+                    digest,
+                } = std::mem::replace(&mut *entry, Aborted)
+                else {
                     unreachable!()
                 };
-                tmp.persist(target)?;
+                // Recheck atomically even if the destination was absent at start.
+                let published = if replace_existing {
+                    tmp.persist(&target.resolved)
+                } else {
+                    tmp.persist_noclobber(&target.resolved)
+                };
+                if let Err(failure) = published {
+                    // Keep staged data private for a later finish retry.
+                    let reset = failure
+                        .file
+                        .as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o600));
+                    *entry = Upload {
+                        tmp: failure.file,
+                        target,
+                        replace_existing,
+                        size,
+                        digest,
+                    };
+                    reset?;
+                    return Err(failure.error.into());
+                }
                 *entry = Done(reply.clone());
                 Ok(reply)
             }

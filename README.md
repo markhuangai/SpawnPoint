@@ -51,6 +51,8 @@ flowchart TB
 
 V1 supports direct MCP connections over Streamable HTTP. For remote access, an optional gateway such as [MCPHub](https://github.com/samanhappy/mcphub) can authenticate clients and reach the container over a private network.
 
+A failed command returns its exit status and the service stays available. Losing the shared worker stops the service with a nonzero exit. Operators control Docker restart policies. Restarting never replays a command.
+
 The controller keeps its credentials private. The worker runs under the Linux user and group you choose. **A writable mount lets commands change files on your host.** Share only the folders and credentials the work requires.
 
 SpawnPoint marks status checks as read-only and commands as capable of making changes. Each AI platform decides which actions to allow or ask you to confirm.
@@ -114,9 +116,9 @@ For a cancellable website, call `background` with `{"reference":"site-1","argv":
 
 Use `terminal_open` for a live shell. Supply the terminal ID to `terminal_write` (include a newline or Ctrl-C), `terminal_read`, `terminal_resize`, `terminal_reattach` and `terminal_close`. Start the byte cursor at zero. Never replay uncertain input automatically. For exact output, decode each base64 `data` page and concatenate the bytes before decoding UTF-8. Terminal writes accept either `text` or base64 `data` and report decoded bytes accepted. Resume with only the remaining bytes in `data`, even when the split is inside a character. Terminal handles expire on shell exit, closure or replacement.
 
-Use `list`, `read` and `search` for directories and small text files. For `list` and `search`, pass each non-null `next` as `cursor`. Restart pagination if the directory or file changes. `edit` replaces one exact section including whitespace. Reread if the match count differs from one. `write` replaces the entire file, including with empty text. Coordinate competing writers externally.
+Use `list`, `read` and `search` for directories and small text files. For `list` and `search`, pass each non-null `next` as `cursor`. Restart pagination if the directory or file changes. `edit` replaces one exact section including whitespace. Reread if the match count differs from one. `write` replaces the entire file, including with empty text. Edits, writes and uploads follow symbolic links and preserve the link itself. A write or upload can create a missing target in an existing directory. An edit requires an existing target. If a link points elsewhere at upload finish, start a new upload after checking the path. Coordinate competing writers externally.
 
-A resource template such as `spawnpoint://<workspace>/{+path}` serves new files directly. For files above 256 KiB use `download_start` then `download_chunk`, and verify the size and SHA-256. For writes use `upload_start` with the size and SHA-256, send base64 `upload_chunk` calls with decoded byte offsets, and call `upload_finish`. Finishing verifies before atomic replacement and can overwrite intervening changes. Retry identical chunks or finish with the same live handle. Use `transfer_abort` to discard staging or release a handle. Transfer handles are temporary.
+A resource template such as `spawnpoint://<workspace>/{+path}` serves new files directly. For files above 256 KiB use `download_start` then `download_chunk`, and verify the size and SHA-256. For writes use `upload_start` with the size and SHA-256, send base64 `upload_chunk` calls with decoded byte offsets, and call `upload_finish`. By default, `replace_existing` is false. An upload refuses to overwrite a file, including one created while chunks were in flight. To allow atomic replacement after verification, set `"replace_existing":true` in `upload_start`. This can overwrite intervening changes. Replacing a regular file keeps its ordinary permission bits and strips setuid, setgid and sticky bits. Newly uploaded files use `0600`. Retry identical chunks or finish with the same live handle. Use `transfer_abort` to discard staging or release a handle. Transfer handles are temporary.
 
 ### Extend the runtime
 

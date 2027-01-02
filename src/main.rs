@@ -4,6 +4,10 @@ fn main() {
         let code = match error.to_string().as_str() {
             "config_read" => "config_read",
             "config_invalid" => "config_invalid",
+            "worker_disconnected" => {
+                eprintln!("stage=runtime code=worker_disconnected");
+                std::process::exit(1);
+            }
             "worker_permissions" => std::process::exit(1),
             "state_unavailable" => "state_unavailable",
             _ => "startup_failed",
